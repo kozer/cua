@@ -218,10 +218,14 @@ fn connect_attested(deadline: Instant) -> Result<(UnixStream, libc::pid_t)> {
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.connect_timeout(&socket2::SockAddr::unix(&path)?, remaining(deadline)?)?;
     let stream: UnixStream = socket.into();
-    let wayland = wayland_socket_with_timeout(remaining(deadline)?)?;
     let ipc_pid = peer_pid(stream.as_raw_fd())?;
+    if let Some(&pinned) = RECOGNIZED.get() {
+        let pid = attest_peer(Some(pinned), ipc_pid, pinned)?;
+        return Ok((stream, pid));
+    }
+    let wayland = wayland_socket_with_timeout(remaining(deadline)?)?;
     let wl_pid = peer_pid(wayland.as_raw_fd())?;
-    let pid = attest_peer(RECOGNIZED.get().copied(), ipc_pid, wl_pid)?;
+    let pid = attest_peer(None, ipc_pid, wl_pid)?;
     let _ = RECOGNIZED.set(pid);
     Ok((stream, pid))
 }

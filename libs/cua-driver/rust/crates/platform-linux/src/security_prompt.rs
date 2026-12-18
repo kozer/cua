@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Linux enforcement of [`cua_driver_core::security_prompt`]: refuses agent
-//! input aimed at polkit authentication agents and desktop credential prompts
-//! (unless the dispatch boundary stamped `PromptInput::Allow` in unrestricted
-//! mode).
+//! input while a polkit authentication agent or desktop credential prompt is
+//! active on screen or targeted directly (unless the dispatch boundary stamped
+//! `PromptInput::Allow` in unrestricted mode).
 
 use async_trait::async_trait;
 use cua_driver_core::{
@@ -16,15 +16,27 @@ use serde_json::Value;
 
 use crate::x11::WindowInfo;
 
-/// Resolve the full executable basename for `pid` from `/proc/<pid>/exe`,
-/// falling back to `/proc/<pid>/comm`. Reading `/proc/<pid>/exe` avoids the
-/// kernel's 15-byte `comm` truncation (`polkit-gnome-au`).
+/// Resolve the executable basename for `pid` from `/proc/<pid>/exe`, falling
+/// back to `/proc/<pid>/cmdline` argv[0] and then `/proc/<pid>/comm`.
+/// Reading `exe` / `cmdline` avoids the kernel's 15-byte `comm` truncation
+/// (`polkit-gnome-au`), while `linux_prompt_owner` also matches truncated
+/// 15-byte `comm` prefixes when `exe`/`cmdline` are restricted.
 pub fn process_name_for_pid(pid: u32) -> Option<String> {
     if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
         if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
             let trimmed = name.trim_end_matches(" (deleted)").trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_owned());
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        if let Some(argv0) = raw.split(|&b| b == 0).next().filter(|s| !s.is_empty()) {
+            if let Ok(s) = std::str::from_utf8(argv0) {
+                let base = s.rsplit('/').next().unwrap_or(s).trim();
+                if !base.is_empty() {
+                    return Some(base.to_owned());
+                }
             }
         }
     }
@@ -60,10 +72,17 @@ fn point_in_window(win: &WindowInfo, x: f64, y: f64) -> bool {
 }
 
 /// Whether any Linux polkit / credential prompt window is currently on screen.
+/// Fails closed (`true`) when window enumeration fails on an attested session.
 pub fn security_prompt_on_screen() -> bool {
-    crate::wayland::list_windows_dispatch(None)
-        .into_iter()
-        .any(|w| w.is_on_screen && prompt_owner_for_window(&w).is_some())
+    match crate::wayland::list_windows_checked(None) {
+        Ok(windows) => windows
+            .into_iter()
+            .any(|w| w.is_on_screen && prompt_owner_for_window(&w).is_some()),
+        Err(error) => {
+            tracing::warn!("linux security prompt check failed closed: {error:#}");
+            true
+        }
+    }
 }
 
 fn desktop_points(args: &Value) -> Vec<(f64, f64)> {
@@ -89,9 +108,11 @@ fn desktop_points(args: &Value) -> Vec<(f64, f64)> {
     pts
 }
 
-/// Check an input tool call's arguments against Linux security prompts.
-/// Returns `Some(refusal)` if the call targets a polkit/credential prompt.
-pub fn check_input_args(args: &Value) -> Option<ToolResult> {
+fn check_input_args_with_windows(
+    args: &Value,
+    windows: anyhow::Result<Vec<WindowInfo>>,
+    frame_origin: (i32, i32),
+) -> Option<ToolResult> {
     if PromptInput::from_args(args) == PromptInput::Allow {
         return None;
     }
@@ -106,41 +127,49 @@ pub fn check_input_args(args: &Value) -> Option<ToolResult> {
         }
     }
 
+    let windows = match windows {
+        Ok(ws) => ws,
+        Err(error) => {
+            tracing::warn!("linux security prompt window enumeration failed closed: {error:#}");
+            return Some(security_prompt::refusal(
+                "linux_security_prompt_enumeration_unavailable",
+            ));
+        }
+    };
+
+    // Refuse ALL input while any polkit/credential prompt is visible on screen
+    // (stops keyboard grabs, overlapping prompts, and pid/window-scoped bypasses).
+    if let Some(owner) = windows
+        .iter()
+        .filter(|w| w.is_on_screen)
+        .find_map(prompt_owner_for_window)
+    {
+        return Some(security_prompt::refusal(&owner));
+    }
+
     let wid = args.get("window_id").and_then(Value::as_u64);
+    if let Some(target_wid) = wid {
+        if let Some(owner) = windows
+            .iter()
+            .find(|w| w.xid == target_wid)
+            .and_then(prompt_owner_for_window)
+        {
+            return Some(security_prompt::refusal(&owner));
+        }
+    }
+
     let is_desktop_scope = args.get("scope").and_then(Value::as_str) == Some("desktop")
         || (args.get("pid").is_none() && wid.is_none());
-    let pts = desktop_points(args);
-
-    if wid.is_some() || is_desktop_scope {
-        let windows = crate::wayland::list_windows_dispatch(None);
-        if let Some(target_wid) = wid {
-            if let Some(win) = windows.iter().find(|w| w.xid == target_wid) {
-                if let Some(owner) = prompt_owner_for_window(win) {
-                    return Some(security_prompt::refusal(&owner));
-                }
-            }
-        }
-        if is_desktop_scope {
-            if !pts.is_empty() {
-                for (x, y) in pts {
-                    if let Some(owner) = windows
-                        .iter()
-                        .filter(|w| point_in_window(w, x, y))
-                        .find_map(prompt_owner_for_window)
-                    {
-                        return Some(security_prompt::refusal(&owner));
-                    }
-                }
-            } else {
-                // Desktop-scope keyboard input (no pid/window_id/x/y) lands on the
-                // focused window; refuse if a polkit/credential prompt is on screen.
-                if let Some(owner) = windows
-                    .iter()
-                    .filter(|w| w.is_on_screen)
-                    .find_map(prompt_owner_for_window)
-                {
-                    return Some(security_prompt::refusal(&owner));
-                }
+    if is_desktop_scope {
+        let (ox, oy) = (f64::from(frame_origin.0), f64::from(frame_origin.1));
+        for (px, py) in desktop_points(args) {
+            let (lx, ly) = (px + ox, py + oy);
+            if let Some(owner) = windows
+                .iter()
+                .filter(|w| point_in_window(w, lx, ly))
+                .find_map(prompt_owner_for_window)
+            {
+                return Some(security_prompt::refusal(&owner));
             }
         }
     }
@@ -148,7 +177,20 @@ pub fn check_input_args(args: &Value) -> Option<ToolResult> {
     None
 }
 
-/// Wrapper enforcing Linux polkit/credential prompt protection on any input tool.
+/// Check an input tool call's arguments against Linux security prompts.
+/// Returns `Some(refusal)` if the call targets a polkit/credential prompt,
+/// if any prompt is visible on screen, or if window enumeration fails.
+pub fn check_input_args(args: &Value) -> Option<ToolResult> {
+    if PromptInput::from_args(args) == PromptInput::Allow {
+        return None;
+    }
+    let windows = crate::wayland::list_windows_checked(None);
+    let origin = crate::wayland::desktop_frame_origin();
+    check_input_args_with_windows(args, windows, origin)
+}
+
+/// Tool wrapper that enforces [`check_input_args`] before delegating to an
+/// input tool on Linux.
 pub struct SecurityPromptGuardTool<T: Tool> {
     inner: T,
 }
@@ -167,12 +209,13 @@ impl<T: Tool + Send + Sync> Tool for SecurityPromptGuardTool<T> {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         let check_args = args.clone();
-        let refusal = tokio::task::spawn_blocking(move || check_input_args(&check_args))
-            .await
-            .ok()
-            .flatten();
-        if let Some(refused) = refusal {
-            return refused;
+        match tokio::task::spawn_blocking(move || check_input_args(&check_args)).await {
+            Ok(Some(refused)) => return refused,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!("linux security prompt guard task failed closed: {err}");
+                return security_prompt::refusal("linux_security_prompt_check_failed");
+            }
         }
         self.inner.invoke(args).await
     }
@@ -183,6 +226,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn sample_window(xid: u64, app_name: &str, x: i32, y: i32, on_screen: bool) -> WindowInfo {
+        WindowInfo {
+            xid,
+            pid: None,
+            app_name: app_name.to_owned(),
+            title: app_name.to_owned(),
+            is_on_screen: on_screen,
+            z_index: None,
+            x,
+            y,
+            width: 400,
+            height: 200,
+        }
+    }
+
     #[test]
     fn unrestricted_allow_arg_bypasses_check() {
         let args = json!({
@@ -191,7 +249,9 @@ mod tests {
             "y": 100,
             "_security_prompt_input_allowed": true,
         });
-        assert!(check_input_args(&args).is_none());
+        assert!(
+            check_input_args_with_windows(&args, Err(anyhow::anyhow!("boom")), (0, 0)).is_none()
+        );
     }
 
     #[test]
@@ -205,5 +265,36 @@ mod tests {
             Some("hyprpolkitagent")
         );
         assert!(prompt_owner_for(None, Some("kitty")).is_none());
+    }
+
+    #[test]
+    fn fails_closed_when_window_enumeration_errors() {
+        let args = json!({"pid": 1234, "window_id": 9, "x": 10, "y": 10});
+        let refused =
+            check_input_args_with_windows(&args, Err(anyhow::anyhow!("ipc timeout")), (0, 0));
+        assert!(refused.is_some());
+    }
+
+    #[test]
+    fn refuses_pid_scoped_input_while_polkit_prompt_is_on_screen() {
+        let args = json!({"pid": 999999, "window_id": 42, "text": "hello"});
+        let windows = vec![
+            sample_window(42, "kitty", 0, 0, true),
+            sample_window(77, "polkit-gnome-authentication-agent-1", 500, 300, true),
+        ];
+        let refused = check_input_args_with_windows(&args, Ok(windows), (0, 0));
+        assert!(refused.is_some());
+    }
+
+    #[test]
+    fn applies_negative_desktop_frame_origin_before_hit_test() {
+        // Off-screen check still validates window_id targeting; on-screen negative
+        // layout coordinates (-1800, 100) correspond to desktop-frame (120, 100)
+        // when the left monitor sits at x = -1920.
+        let win = sample_window(55, "pinentry-qt", -1850, 50, true);
+        assert!(point_in_window(&win, 120.0 + (-1920.0), 100.0));
+        let args = json!({"scope": "desktop", "x": 120, "y": 100});
+        let refused = check_input_args_with_windows(&args, Ok(vec![win]), (-1920, 0));
+        assert!(refused.is_some());
     }
 }

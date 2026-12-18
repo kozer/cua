@@ -145,6 +145,7 @@ pub const LINUX_PROMPT_OWNERS: &[&str] = &[
     // Polkit authentication agents across Wayland & X11 desktops.
     "polkit-gnome-authentication-agent-1",
     "polkit-kde-authentication-agent-1",
+    "org.kde.polkit-kde-authentication-agent-1",
     "polkit-mate-authentication-agent-1",
     "lxpolkit",
     "lxqt-policykit-agent",
@@ -155,20 +156,31 @@ pub const LINUX_PROMPT_OWNERS: &[&str] = &[
     "soteria",
     "ukui-polkit",
     "polkit-dumb-agent",
+    "cosmic-osd",
     // Desktop keyring, GPG pinentry, and SSH askpass prompts.
     "gcr-prompter",
     "gcr4-prompter",
+    "kwalletd5",
+    "kwalletd6",
+    "ksecretd",
     "pinentry",
+    "pinentry-gtk",
     "pinentry-gtk-2",
     "pinentry-gnome3",
     "pinentry-qt",
     "pinentry-qt5",
+    "pinentry-fltk",
     "pinentry-curses",
+    "pinentry-tty",
     "ksshaskpass",
     "ssh-askpass",
+    "gnome-ssh-askpass",
     "x11-ssh-askpass",
     "lxqt-openssh-askpass",
 ];
+
+/// Kernel `TASK_COMM_LEN - 1` maximum byte length of `/proc/<pid>/comm`.
+const LINUX_COMM_MAX_LEN: usize = 15;
 
 /// How a Linux window owned by a process with this `app_id`/WM_CLASS or
 /// executable basename is treated.
@@ -176,9 +188,15 @@ pub fn linux_prompt_owner(app_id: Option<&str>, process_name: Option<&str>) -> P
     let matches_owner = |candidate: &str| {
         let base = candidate.rsplit('/').next().unwrap_or(candidate).trim();
         !base.is_empty()
-            && LINUX_PROMPT_OWNERS
-                .iter()
-                .any(|owner| owner.eq_ignore_ascii_case(base))
+            && LINUX_PROMPT_OWNERS.iter().any(|owner| {
+                owner.eq_ignore_ascii_case(base)
+                    || (base.len() == LINUX_COMM_MAX_LEN
+                        && owner.len() > LINUX_COMM_MAX_LEN
+                        && owner
+                            .as_bytes()
+                            .get(..LINUX_COMM_MAX_LEN)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(base.as_bytes())))
+            })
     };
     if app_id.is_some_and(matches_owner) || process_name.is_some_and(matches_owner) {
         PromptOwner::Always
@@ -241,6 +259,26 @@ pub fn refusal(owner: &str) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_prompt_owners_match_truncated_proc_comm() {
+        assert_eq!(
+            linux_prompt_owner(None, Some("polkit-gnome-au")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(None, Some("polkit-kde-auth")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(Some("org.kde.polkit-kde-authentication-agent-1"), None),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(None, Some("short-prefix")),
+            PromptOwner::None
+        );
+    }
 
     #[test]
     fn linux_prompt_owners_match_polkit_and_credential_agents() {
